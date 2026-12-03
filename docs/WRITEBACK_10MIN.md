@@ -5,6 +5,65 @@
 
 ---
 
+## 0. 30초 복기
+
+### 전체 흐름 한 장
+
+```
+[게스트가 링크 열기]  GET /guest/invitation/{token}
+  GuestGroupCache.get("guest:group:{id}")
+    ├ hit  → Redis 값 그대로 반환 (DB 0회)
+    └ miss → 앱이 DB 조회(사물함 + 쪽지 수) → Redis SET (TTL 60s) → 반환   ← ① cache-aside
+
+[게스트가 쪽지 쓰기]  POST /guest/{groupId}/{token}/add
+  RPUSH maimu:write-buffer → 201 응답 (DB 0회)                             ← ② write-back 접수
+
+[스케줄러, 200ms마다]
+  LRANGE 0..999 → 사물함 IN 조회 → 트랜잭션 batch INSERT → 커밋 → LTRIM    ← ② write-back 저장
+    └ 실패하면?
+       ├ 제약 위반(DataIntegrityViolationException, 예: 저장 도중 사물함 삭제 → FK 위반)
+       │   → 1,000건 트랜잭션 전체 롤백 (TransactionTemplate)
+       │   → insertOneByOne: 한 건씩 INSERT
+       │       ├ 성공 → LPOP으로 버퍼에서 제거
+       │       └ 또 실패 → RPUSH maimu:write-buffer:dead (dead letter) 후 LPOP
+       │     → 불량 1건만 격리되고 나머지는 정상 반영. 버퍼가 막히지 않음
+       └ 그 외 오류(DB 다운 등) → 롤백, 버퍼는 그대로 → 200ms 뒤 재시도 (유실 없음)
+  → 그룹별 evict("guest:group:{id}")                                      ← ③ 캐시 무효화
+  → SSE send(주인 memberId, "maimu", {groupId, count})                    ← ④ 실시간 알림
+
+[주인 화면]  GET /notification/subscribe (text/event-stream, 연결 유지)
+  Map<memberId, Set<SseEmitter>>에 등록 → 30초 heartbeat
+  → "maimu" 이벤트가 오면 토스트 표시. 접속 안 해 있으면 매시 이메일로 대신 알림
+```
+
+| | 한 줄 정의 | 이 프로젝트에서 |
+| --- | --- | --- |
+| ① cache-aside | **읽기** 전략. 앱이 캐시를 먼저 보고, 없으면 앱이 DB를 읽어 채운다 | 게스트 링크의 사물함 요약 |
+| ② write-back | **쓰기** 전략. 빠른 곳(Redis)에 먼저 받고 DB에는 모아서 나중에 쓴다 | 게스트 쪽지 작성 |
+| ③ evict | 캐시를 고치지 않고 **지운다**. 다음 읽기가 DB에서 새로 채운다 | flush 후, 사물함 수정·삭제, 쪽지 삭제 |
+| ④ SSE | 서버 → 클라이언트 **단방향** 스트림 | **DB 반영 후** 알림이라, 알림을 누르면 쪽지가 반드시 있다 |
+
+### k6 부하테스트 핵심 (사물함 1곳에 쓰기 집중)
+
+| 지표 | 전 (락 + 건별 커밋) | 후 (Write-back) | 측정 조건 |
+| --- | ---: | ---: | --- |
+| 쓰기 TPS | 63.9 | **9,251** | closed, VU 100, 30초 |
+| p99 | 3.4s | **24ms** | 위와 같은 실행 |
+| p99.9 | 118ms | **28.5ms** | open, 초당 60건 고정 |
+| 정합성 | | 접수 **387,869 = DB 387,869** | 최대 적체 7,482건, 부하 종료 후 384ms 안에 비워짐 |
+
+- 단계별로 나눠 쟀다. 락 제거만으로 63.9 → 430, Write-back을 더해 430 → 9,251.
+- TPS는 **접수** 기준이다. 그래서 접수 수와 DB 행 수를 따로 비교해 검증했다.
+
+**closed와 open을 나눈 이유**
+- **closed**(VU N명이 응답을 받아야 다음 요청을 보냄)는 서버를 꽉 채운다 → **최대 처리량(TPS)** 측정용.
+- 그런데 closed에서는 서버가 느려지면 도구도 요청을 덜 보낸다. 그래서 지연이 실제보다 좋게 나온다(coordinated omission).
+- **open**(응답과 무관하게 초당 N건)은 실제 사용자처럼 계속 들어온다 → **꼬리 지연(p99.9)** 측정용.
+
+> 한 줄: "처리량 한계는 closed로, 꼬리 지연은 도착률을 고정한 open으로 나눠 쟀습니다."
+
+---
+
 ## 1. 한 줄 요약 (1분)
 
 **"쓰기를 '접수'와 '저장'으로 쪼갰다."**
